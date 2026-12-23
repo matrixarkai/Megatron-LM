@@ -9,6 +9,8 @@ Handles kernel compilation, launching, and stream coordination.
 import os
 from typing import Any, Tuple
 
+import numpy as np
+
 try:
     import cupy as cp
 
@@ -42,7 +44,7 @@ class KernelLauncher:
             kernel_source = f.read()
 
         self.chunked_copy_kernel = cp.RawKernel(
-            kernel_source, "chunked_batched_copy_kernel", options=("-std=c++11",)
+            kernel_source, "compact_batched_copy_kernel", options=("-std=c++11",)
         )
 
     def set_streams(self, pack_stream, unpack_stream) -> None:
@@ -63,7 +65,7 @@ class KernelLauncher:
 
     def launch_pack(
         self,
-        gpu_plan: Tuple[Any, Any, Any, int],
+        gpu_plan: Tuple[Any, int, int, int, bool],
         pack_stream,
         torch_pack_stream_wrapper: torch.cuda.ExternalStream,
         pack_event: torch.cuda.Event,
@@ -72,7 +74,7 @@ class KernelLauncher:
         Launch pack kernel to copy data from user tensors to send buffer.
 
         Args:
-            gpu_plan: Tuple of (cp_src_addrs, cp_dst_addrs, cp_sizes, num_chunks)
+            gpu_plan: Compact transfer table, packed buffer address, counts, and direction
                 as CuPy arrays
             pack_stream: CUDA stream (cuda.core.experimental.Stream) - unused,
                 kept for compatibility
@@ -85,7 +87,7 @@ class KernelLauncher:
             return
 
         # Unpack cached CuPy arrays from gpu_plan
-        cp_src, cp_dst, cp_sizes, num_chunks = gpu_plan
+        transfers, buffer, num_transfers, num_chunks, is_pack = gpu_plan
 
         # Grid/Block configuration
         THREADS_PER_BLOCK = 1024
@@ -97,7 +99,13 @@ class KernelLauncher:
         self.chunked_copy_kernel(
             (NUM_BLOCKS,),
             (THREADS_PER_BLOCK,),
-            (cp_src, cp_dst, cp_sizes, num_chunks),
+            (
+                transfers,
+                np.uint64(buffer),
+                np.int32(num_transfers),
+                np.int32(num_chunks),
+                np.int32(is_pack),
+            ),
             stream=self.cp_pack_stream,
         )
         nvtx_range_pop("Launch Pack Kernel")
@@ -106,7 +114,7 @@ class KernelLauncher:
 
     def launch_unpack(
         self,
-        gpu_plan: Tuple[Any, Any, Any, int],
+        gpu_plan: Tuple[Any, int, int, int, bool],
         unpack_stream,
         torch_unpack_stream_wrapper: torch.cuda.ExternalStream,
         unpack_event: torch.cuda.Event,
@@ -115,7 +123,7 @@ class KernelLauncher:
         Launch unpack kernel to copy data from receive buffer to user tensors.
 
         Args:
-            gpu_plan: Tuple of (cp_src_addrs, cp_dst_addrs, cp_sizes, num_chunks)
+            gpu_plan: Compact transfer table, packed buffer address, counts, and direction
                 as CuPy arrays
             unpack_stream: CUDA stream (cuda.core.experimental.Stream) - unused,
             kept for compatibility
@@ -128,7 +136,7 @@ class KernelLauncher:
             return
 
         # Unpack cached CuPy arrays from gpu_plan
-        cp_src, cp_dst, cp_sizes, num_chunks = gpu_plan
+        transfers, buffer, num_transfers, num_chunks, is_pack = gpu_plan
 
         # Grid/Block configuration
         THREADS_PER_BLOCK = 1024
@@ -140,7 +148,13 @@ class KernelLauncher:
         self.chunked_copy_kernel(
             (NUM_BLOCKS,),
             (THREADS_PER_BLOCK,),
-            (cp_src, cp_dst, cp_sizes, num_chunks),
+            (
+                transfers,
+                np.uint64(buffer),
+                np.int32(num_transfers),
+                np.int32(num_chunks),
+                np.int32(is_pack),
+            ),
             stream=self.cp_unpack_stream,
         )
         nvtx_range_pop("Launch Unpack Kernel")

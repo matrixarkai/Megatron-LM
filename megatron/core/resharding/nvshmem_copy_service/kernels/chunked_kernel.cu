@@ -11,23 +11,66 @@ typedef uint64_t uintptr_t;
 constexpr int FLOAT4_SIZE = 16;              // 16 bytes per float4
 constexpr int MAX_CHUNKS_PER_BLOCK = 512;    // Max chunks per block for shared memory
 
-extern "C" {
+constexpr size_t COPY_CHUNK_BYTES = 128 * 1024;
 
-/**
- * Chunked batched copy kernel implementation
- *
- * This kernel performs efficient batched memory copies using:
- * 1. Contiguous block assignment for better load balancing
- * 2. Shared memory prefetching of chunk metadata
- * 3. Vectorized float4 (16-byte) copies for aligned data
- * 4. Byte-by-byte fallback for unaligned or small data
- */
-__global__ void chunked_batched_copy_kernel(
-    uint8_t** src_addrs,
-    uint8_t** dst_addrs,
-    size_t* sizes,
-    int total_chunks
-) {
+struct Chunk {
+    uint8_t* src;
+    uint8_t* dst;
+    size_t size;
+};
+
+struct ExpandedPlan {
+    uint8_t** src;
+    uint8_t** dst;
+    size_t* sizes;
+
+    __device__ Chunk get(size_t chunk) const {
+        return {src[chunk], dst[chunk], sizes[chunk]};
+    }
+};
+
+// Four 64-bit words per transfer, in the order serialized by the planner.
+struct Transfer {
+    uint64_t tensor_address;
+    uint64_t buffer_offset;
+    uint64_t bytes;
+    uint64_t first_chunk;
+};
+
+struct CompactPlan {
+    const Transfer* transfers;
+    size_t num_transfers;
+    size_t num_chunks;
+    uint8_t* buffer;
+    bool pack;
+
+    __device__ Chunk get(size_t chunk) const {
+        size_t index = chunk;
+        if (num_transfers != num_chunks) {
+            // Find the last transfer whose first chunk is at or before chunk.
+            size_t lo = 0;
+            size_t hi = num_transfers;
+            while (hi - lo > 1) {
+                const size_t mid = lo + (hi - lo) / 2;
+                if (transfers[mid].first_chunk <= chunk) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            index = lo;
+        }
+        const Transfer task = transfers[index];
+        const size_t offset = (chunk - task.first_chunk) * COPY_CHUNK_BYTES;
+        auto* tensor = reinterpret_cast<uint8_t*>(task.tensor_address) + offset;
+        auto* packed = buffer + task.buffer_offset + offset;
+        const size_t size = min(COPY_CHUNK_BYTES, static_cast<size_t>(task.bytes) - offset);
+        return pack ? Chunk{tensor, packed, size} : Chunk{packed, tensor, size};
+    }
+};
+
+template <typename Plan>
+__device__ void copy_chunks(Plan plan, int total_chunks) {
     // Shared memory for metadata prefetching
     __shared__ uint8_t* s_src_addrs[MAX_CHUNKS_PER_BLOCK];
     __shared__ uint8_t* s_dst_addrs[MAX_CHUNKS_PER_BLOCK];
@@ -50,9 +93,10 @@ __global__ void chunked_batched_copy_kernel(
             min(static_cast<size_t>(MAX_CHUNKS_PER_BLOCK), end_chunk - tile_start));
         for (int i = threadIdx.x; i < tile_size; i += blockDim.x) {
             const size_t global_chunk_id = tile_start + i;
-            s_src_addrs[i] = src_addrs[global_chunk_id];
-            s_dst_addrs[i] = dst_addrs[global_chunk_id];
-            s_sizes[i] = sizes[global_chunk_id];
+            const Chunk chunk = plan.get(global_chunk_id);
+            s_src_addrs[i] = chunk.src;
+            s_dst_addrs[i] = chunk.dst;
+            s_sizes[i] = chunk.size;
         }
         __syncthreads();
 
@@ -106,6 +150,14 @@ __global__ void chunked_batched_copy_kernel(
     __threadfence_system();
 }
 
+extern "C" __global__ void chunked_batched_copy_kernel(
+    uint8_t** src_addrs, uint8_t** dst_addrs, size_t* sizes, int total_chunks) {
+    copy_chunks(ExpandedPlan{src_addrs, dst_addrs, sizes}, total_chunks);
 }
 
-
+extern "C" __global__ void compact_batched_copy_kernel(
+    const Transfer* transfers, uint8_t* buffer, int num_transfers, int total_chunks, int pack) {
+    copy_chunks(CompactPlan{transfers, static_cast<size_t>(num_transfers),
+                            static_cast<size_t>(total_chunks), buffer, pack != 0},
+                total_chunks);
+}
