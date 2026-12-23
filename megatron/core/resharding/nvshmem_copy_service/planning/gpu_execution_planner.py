@@ -21,6 +21,7 @@ import torch
 from ..logger import PELogger
 from ..memory.tensor_pointer_utils import TensorPointerExtractor
 from ..nvshmem_types import ReceiveRequest, ScheduledBatch
+from .copy_descriptors import build_copy_descriptors
 
 
 class GPUExecutionPlanner:
@@ -28,7 +29,6 @@ class GPUExecutionPlanner:
 
     def __init__(self):
         self.tensor_utils = TensorPointerExtractor()
-        self.CHUNK_SIZE = 128 * 1024  # 128KB chunks
 
     def create_gpu_plans(
         self,
@@ -71,7 +71,7 @@ class GPUExecutionPlanner:
 
                 # Plan kernel args for packing
                 send_batch.gpu_plan = self._plan_kernel_args(
-                    ptrs, positions, sizes, is_pack=True, buffer_base=send_slots[i % 2].data_ptr()
+                    ptrs, positions, sizes, is_pack=True, slot=send_slots[i % 2]
                 )
                 task_ids = [t.task_id for t in send_batch.tasks]
                 PELogger.debug(
@@ -135,7 +135,7 @@ class GPUExecutionPlanner:
 
                 # Plan kernel args for unpacking
                 recv_batch.gpu_plan = self._plan_kernel_args(
-                    ptrs, positions, sizes, is_pack=False, buffer_base=recv_slots[i % 2].data_ptr()
+                    ptrs, positions, sizes, is_pack=False, slot=recv_slots[i % 2]
                 )
 
                 if recv_batch.gpu_plan is None:
@@ -161,62 +161,12 @@ class GPUExecutionPlanner:
         positions: List[int],
         sizes: List[int],
         is_pack: bool,
-        buffer_base: int,
-    ) -> Optional[Tuple[object, object, object, int]]:
-        """
-        Generate GPU-ready pointer arrays for kernel execution.
-
-        Applies 128KB chunking to break large transfers into smaller pieces.
-
-        Args:
-            ptrs: List of tensor data pointers
-            positions: List of positions within tensors
-            sizes: List of transfer sizes
-            is_pack: True for pack (user->buffer), False for unpack (buffer->user)
-            buffer_base: Base pointer of the buffer
-
-        Returns:
-            Tuple of (cp_src_addrs, cp_dst_addrs, cp_sizes, num_chunks) as
-            CuPy arrays, or None if no work.
-        """
-        h_src_addrs: List[int] = []
-        h_dst_addrs: List[int] = []
-        h_sizes: List[int] = []
-
-        packed_offset = 0
-
-        for ptr, pos, size in zip(ptrs, positions, sizes):
-            num_chunks = (size + self.CHUNK_SIZE - 1) // self.CHUNK_SIZE
-
-            for c in range(num_chunks):
-                chunk_offset = c * self.CHUNK_SIZE
-                chunk_size = min(self.CHUNK_SIZE, size - chunk_offset)
-
-                if is_pack:
-                    # Pack: user tensor -> buffer
-                    h_src_addrs.append(ptr + pos + chunk_offset)
-                    h_dst_addrs.append(buffer_base + packed_offset + chunk_offset)
-                else:
-                    # Unpack: buffer -> user tensor
-                    h_src_addrs.append(buffer_base + packed_offset + chunk_offset)
-                    h_dst_addrs.append(ptr + pos + chunk_offset)
-
-                h_sizes.append(chunk_size)
-
-            packed_offset += size
-
-        total_chunks = len(h_sizes)
-        if total_chunks == 0:
+        slot: torch.Tensor,
+    ) -> Optional[Tuple[object, int, int, int, bool]]:
+        """Upload one descriptor per nonempty transfer."""
+        descriptors, chunks = build_copy_descriptors(ptrs, positions, sizes, slot.nbytes)
+        if not descriptors:
             return None
-
-        # Move to GPU using PyTorch, then convert to CuPy for kernel launching
-        d_src_addrs = torch.tensor(h_src_addrs, dtype=torch.int64, device="cuda")
-        d_dst_addrs = torch.tensor(h_dst_addrs, dtype=torch.int64, device="cuda")
-        d_sizes = torch.tensor(h_sizes, dtype=torch.int64, device="cuda")
-
-        # Convert to CuPy arrays (zero-copy) for kernel launching
-        cp_src_addrs = cp.asarray(d_src_addrs)
-        cp_dst_addrs = cp.asarray(d_dst_addrs)
-        cp_sizes = cp.asarray(d_sizes)
-
-        return (cp_src_addrs, cp_dst_addrs, cp_sizes, total_chunks)
+        table = torch.tensor(descriptors, dtype=torch.int64, device=slot.device)
+        with cp.cuda.Device(slot.device.index):
+            return (cp.asarray(table), slot.data_ptr(), len(descriptors), chunks, is_pack)
